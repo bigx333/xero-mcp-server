@@ -36,7 +36,7 @@ NOTE: To use Payroll-specific queries, the region should be either NZ or UK.
 
 ### Authentication
 
-There are 2 modes of authentication supported in the Xero MCP server:
+There are 3 modes of authentication supported in the Xero MCP server:
 
 #### 1. Custom Connections
 
@@ -132,6 +132,66 @@ accounting.settings
 payroll.settings 
 payroll.employees 
 payroll.timesheets
+```
+
+#### 3. Token Broker (API Proxy)
+
+If you run a Xero token broker (such as `xero-token-broker`) that holds Xero OAuth tokens centrally and issues opaque API keys to clients, point the MCP server at the broker instead of connecting directly to Xero.
+
+##### Environment Variables
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `XERO_API_BASE_URL` | Yes | Base URL of the token broker (e.g. `https://broker.example.com` or `http://127.0.0.1:8080`). Trailing slashes are stripped automatically. Must not point to any `*.xero.com` host. |
+| `XERO_BROKER_API_KEY` | Yes* | Opaque API key issued by the broker (sent as `Authorization: Bearer <key>`). Fails closed if `XERO_API_BASE_URL` is not set. |
+| `XERO_CLIENT_BEARER_TOKEN` | Yes* | Alternative to `XERO_BROKER_API_KEY` when `XERO_API_BASE_URL` is set (`XERO_BROKER_API_KEY` takes precedence if both are provided). |
+| `XERO_TENANT_ID` | No | Pin a specific Xero organisation (`xero-tenant-id`) instead of discovering the first connection from `/connections`. Recommended for least-privilege broker keys that do not grant `-|/connections|GET`. Also works in Custom Connections and Bearer Token modes. |
+| `XERO_ORG_SHORT_CODE` | No | Optional Xero organisation short code (e.g. `!ABC12`) used to construct Xero deep links without calling `GET /api.xro/2.0/Organisation`. Useful for write-only broker keys. |
+
+\* Provide either `XERO_BROKER_API_KEY` or `XERO_CLIENT_BEARER_TOKEN`.
+
+When `XERO_API_BASE_URL` is set:
+- Every `xero-node` API client's `basePath` is rewritten to the broker's matching prefix (`/api.xro/2.0`, `/assets.xro/1.0`, `/files.xro/1.0`, `/projects.xro/2.0`, `/payroll.xro/1.0`, `/payroll.xro/2.0`, `/bankfeeds.xro/1.0`, `/appstore/2.0`, `/finance.xro/1.0`).
+- `/connections` is fetched from `<XERO_API_BASE_URL>/connections` without a `xero-tenant-id` header (and skipped during authentication when `XERO_TENANT_ID` is pinned).
+- No request or broker key is ever sent to any `*.xero.com` host (HTTP redirects are disabled), and OAuth lifecycle methods fail closed.
+- Note: in broker mode, tools that return Xero deep links fetch the organisation short code via `GET /api.xro/2.0/Organisation` unless `XERO_ORG_SHORT_CODE` is set. For write-only broker keys, either set `XERO_ORG_SHORT_CODE` or allow `GET` on `/api.xro/2.0/Organisation`; otherwise the deep link is omitted instead of failing the write.
+- Note: although `appStoreApi.basePath` is rewritten to `<XERO_API_BASE_URL>/appstore/2.0`, `xero-token-broker` currently requires `xero-tenant-id` on every path except `/connections` and rejects tenantless `/appstore/2.0` requests with `403` (no current MCP tool uses `appStoreApi`).
+
+##### Example: Claude Desktop (`claude_desktop_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "xero": {
+      "command": "node",
+      "args": ["/path/to/xero-mcp-server/dist/index.js"],
+      "env": {
+        "XERO_API_BASE_URL": "https://xero-broker.example.com",
+        "XERO_BROKER_API_KEY": "xrb_local_your_broker_api_key",
+        "XERO_TENANT_ID": "your-xero-tenant-uuid"
+      }
+    }
+  }
+}
+```
+
+##### Example: Claude Code (`.mcp.json` or `claude mcp add`)
+
+```json
+{
+  "mcpServers": {
+    "xero": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/path/to/xero-mcp-server/dist/index.js"],
+      "env": {
+        "XERO_API_BASE_URL": "http://127.0.0.1:8080",
+        "XERO_BROKER_API_KEY": "xrb_local_your_broker_api_key",
+        "XERO_TENANT_ID": "your-xero-tenant-uuid"
+      }
+    }
+  }
+}
 ```
 
 
