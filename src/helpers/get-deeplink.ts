@@ -27,10 +27,25 @@ export enum DeepLinkType {
  * @returns
  */
 export const getDeepLink = async (type: DeepLinkType, itemId: string) => {
-  const orgShortCode = await xeroClient.getShortCode();
+  if (xeroClient.isBrokerMode && type === DeepLinkType.MANUAL_JOURNAL) {
+    return manualJournalDeepLink(itemId);
+  }
 
-  if (!orgShortCode) {
-    throw new Error("Failed to retrieve organisation short code");
+  let orgShortCode: string | undefined;
+  if (xeroClient.isBrokerMode) {
+    try {
+      orgShortCode = await xeroClient.getShortCode();
+    } catch {
+      return null;
+    }
+    if (!orgShortCode) {
+      return null;
+    }
+  } else {
+    orgShortCode = await xeroClient.getShortCode();
+    if (!orgShortCode) {
+      throw new Error("Failed to retrieve organisation short code");
+    }
   }
 
   switch (type) {

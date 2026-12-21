@@ -14,6 +14,8 @@ interface XeroSdkErrorBody {
   httpStatusCode?: string;
   problem?: XeroSdkProblem;
   Detail?: string;
+  /** Present on FastAPI / broker error responses, e.g. {"detail": "..."}. */
+  detail?: string;
   /** Present on Xero validation exceptions, e.g. "A validation exception occurred". */
   Message?: string;
   /** Present on Xero validation exceptions, e.g. "ValidationException". */
@@ -90,10 +92,16 @@ function formatHttpStatus(status: number): string {
  */
 function describeSdkError(error: XeroSdkError): string {
   const status = error.response.statusCode;
+  const body = error.response.body;
+  const brokerDetail =
+    typeof body?.detail === "string" && body.detail.trim().length > 0
+      ? body.detail.trim()
+      : undefined;
+  if (brokerDetail) return `${status}: ${brokerDetail}`;
+
   const mapped = formatHttpStatus(status);
   if (mapped) return mapped;
 
-  const body = error.response.body;
   const problem = body?.problem;
   const title =
     problem?.title ?? body?.httpStatusCode ?? body?.Type ?? "HTTP error";
@@ -119,6 +127,17 @@ export function formatError(error: unknown): string {
 
   if (error instanceof AxiosError) {
     const status = error.response?.status;
+    const brokerDetail =
+      typeof error.response?.data?.detail === "string" &&
+      error.response.data.detail.trim().length > 0
+        ? error.response.data.detail.trim()
+        : undefined;
+    if (brokerDetail) {
+      return status !== undefined
+        ? `${status}: ${brokerDetail}`
+        : brokerDetail;
+    }
+
     const detail = error.response?.data?.Detail;
 
     if (status !== undefined) {

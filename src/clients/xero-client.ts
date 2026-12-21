@@ -1,4 +1,4 @@
-import axios, { AxiosError } from "axios";
+import axios, { AxiosError, AxiosRequestConfig } from "axios";
 import dotenv from "dotenv";
 import {
   IXeroClientConfig,
@@ -8,6 +8,7 @@ import {
 } from "xero-node";
 
 import { ensureError } from "../helpers/ensure-error.js";
+import { formatError } from "../helpers/format-error.js";
 
 dotenv.config();
 
@@ -85,14 +86,19 @@ export function normalizeApiBaseUrl(rawUrl: string): string {
 
 export abstract class MCPXeroClient extends XeroClient {
   public tenantId: string;
+  public readonly isBrokerMode: boolean = false;
   protected readonly pinnedTenantId?: string;
   private shortCode: string;
 
-  protected constructor(config?: IXeroClientConfig, pinnedTenantId?: string) {
+  protected constructor(
+    config?: IXeroClientConfig,
+    pinnedTenantId?: string,
+    orgShortCode?: string,
+  ) {
     super(config);
     this.pinnedTenantId = pinnedTenantId;
     this.tenantId = pinnedTenantId ?? "";
-    this.shortCode = "";
+    this.shortCode = orgShortCode ?? "";
   }
 
   public abstract authenticate(): Promise<void>;
@@ -130,10 +136,12 @@ export abstract class MCPXeroClient extends XeroClient {
         const organisation = await this.getOrganisation();
         this.shortCode = organisation.shortCode ?? "";
       } catch (error: unknown) {
-        const err = ensureError(error);
+        const message = this.isBrokerMode
+          ? formatError(error)
+          : ensureError(error).message;
 
         throw new Error(
-          `Failed to get Organisation short code: ${err.message}`,
+          `Failed to get Organisation short code: ${message}`,
         );
       }
     }
@@ -178,8 +186,9 @@ export class CustomConnectionsXeroClient extends MCPXeroClient {
     clientSecret: string;
     grantType: string;
     tenantId?: string;
+    orgShortCode?: string;
   }) {
-    super(config, config.tenantId);
+    super(config, config.tenantId, config.orgShortCode);
     this.clientId = config.clientId;
     this.clientSecret = config.clientSecret;
   }
@@ -278,8 +287,12 @@ export class CustomConnectionsXeroClient extends MCPXeroClient {
 export class BearerTokenXeroClient extends MCPXeroClient {
   private readonly bearerToken: string;
 
-  constructor(config: { bearerToken: string; tenantId?: string }) {
-    super(undefined, config.tenantId);
+  constructor(config: {
+    bearerToken: string;
+    tenantId?: string;
+    orgShortCode?: string;
+  }) {
+    super(undefined, config.tenantId, config.orgShortCode);
     this.bearerToken = config.bearerToken;
   }
 
@@ -301,6 +314,7 @@ const BROKER_OAUTH_UNSUPPORTED_MESSAGE =
   "OAuth lifecycle methods are not supported when using XERO_API_BASE_URL (broker mode); the token broker manages Xero OAuth tokens.";
 
 export class BrokerXeroClient extends MCPXeroClient {
+  public override readonly isBrokerMode = true;
   private readonly bearerToken: string;
   public readonly apiBaseUrl: string;
   private brokerTenants: XeroConnection[];
@@ -309,8 +323,9 @@ export class BrokerXeroClient extends MCPXeroClient {
     bearerToken: string;
     apiBaseUrl: string;
     tenantId?: string;
+    orgShortCode?: string;
   }) {
-    super(undefined, config.tenantId);
+    super(undefined, config.tenantId, config.orgShortCode);
     const trimmedToken = config.bearerToken.trim();
     if (!trimmedToken) {
       throw new Error(
@@ -321,8 +336,15 @@ export class BrokerXeroClient extends MCPXeroClient {
     this.apiBaseUrl = normalizeApiBaseUrl(config.apiBaseUrl);
     this.brokerTenants = [];
 
+    const disableRedirects = {
+      applyToRequest(requestOptions: AxiosRequestConfig): void {
+        requestOptions.maxRedirects = 0;
+      },
+    };
+
     for (const [apiName, prefix] of XERO_API_CLIENT_PREFIXES) {
       this[apiName].basePath = `${this.apiBaseUrl}${prefix}`;
+      this[apiName].setDefaultAuthentication(disableRedirects);
     }
 
     this.setTokenSet({
@@ -338,19 +360,44 @@ export class BrokerXeroClient extends MCPXeroClient {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   override async updateTenants(fullOrgDetails = false): Promise<any[]> {
     const token = this.readTokenSet()?.access_token || this.bearerToken;
-    const response = await axios.get<XeroConnection[]>(
+    const response = await axios.get<unknown>(
       `${this.apiBaseUrl}/connections`,
       {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: "application/json",
         },
+        maxRedirects: 0,
       },
     );
 
-    const tenants: XeroConnection[] = Array.isArray(response.data)
-      ? response.data.map((connection) => ({ ...connection }))
-      : [];
+    if (!Array.isArray(response.data)) {
+      this.brokerTenants = [];
+      if (!this.pinnedTenantId) {
+        this.tenantId = "";
+      }
+      throw new Error(
+        "Invalid /connections response from broker: expected a JSON array",
+      );
+    }
+
+    const tenants: XeroConnection[] = response.data.map((connection) => {
+      if (
+        typeof connection !== "object" ||
+        connection === null ||
+        typeof (connection as { tenantId?: unknown }).tenantId !== "string" ||
+        (connection as { tenantId: string }).tenantId.trim().length === 0
+      ) {
+        this.brokerTenants = [];
+        if (!this.pinnedTenantId) {
+          this.tenantId = "";
+        }
+        throw new Error(
+          "Invalid /connections response from broker: connection missing tenantId",
+        );
+      }
+      return { ...(connection as XeroConnection) };
+    });
 
     if (fullOrgDetails) {
       const orgData = await Promise.all(
@@ -380,6 +427,8 @@ export class BrokerXeroClient extends MCPXeroClient {
       this.tenantId = this.pinnedTenantId;
     } else if (tenants.length > 0) {
       this.tenantId = tenants[0].tenantId;
+    } else {
+      this.tenantId = "";
     }
 
     return this.brokerTenants;
@@ -396,6 +445,12 @@ export class BrokerXeroClient extends MCPXeroClient {
     }
 
     await this.updateTenants(false);
+
+    if (!this.tenantId) {
+      throw new Error(
+        "No Xero connections returned by broker /connections endpoint",
+      );
+    }
   }
 
   override async disconnect(connectionId: string): Promise<TokenSet> {
@@ -407,6 +462,7 @@ export class BrokerXeroClient extends MCPXeroClient {
           Authorization: `Bearer ${token}`,
           Accept: "application/json",
         },
+        maxRedirects: 0,
       },
     );
     return this.readTokenSet();
@@ -448,13 +504,19 @@ export function createXeroClient(
   const clientSecret = env.XERO_CLIENT_SECRET;
   const bearerToken = env.XERO_CLIENT_BEARER_TOKEN;
   const brokerApiKey = env.XERO_BROKER_API_KEY?.trim() || undefined;
-  const apiBaseUrl = env.XERO_API_BASE_URL?.trim() || undefined;
+  const rawApiBaseUrl = env.XERO_API_BASE_URL;
+  const apiBaseUrl = rawApiBaseUrl?.trim() || undefined;
   const tenantId = env.XERO_TENANT_ID?.trim() || undefined;
+  const orgShortCode = env.XERO_ORG_SHORT_CODE?.trim() || undefined;
 
   if (brokerApiKey && !apiBaseUrl) {
     throw new Error(
       "XERO_API_BASE_URL must be set when using XERO_BROKER_API_KEY (broker mode)",
     );
+  }
+
+  if (rawApiBaseUrl !== undefined && !apiBaseUrl) {
+    throw new Error("Invalid XERO_API_BASE_URL: must not be empty when set");
   }
 
   if (!apiBaseUrl && bearerToken?.trim().startsWith("xrb_")) {
@@ -475,6 +537,7 @@ export function createXeroClient(
       bearerToken: token,
       apiBaseUrl: normalizedBaseUrl,
       tenantId,
+      orgShortCode,
     });
   }
 
@@ -486,12 +549,14 @@ export function createXeroClient(
     ? new BearerTokenXeroClient({
         bearerToken,
         tenantId,
+        orgShortCode,
       })
     : new CustomConnectionsXeroClient({
         clientId: clientId!,
         clientSecret: clientSecret!,
         grantType: grant_type,
         tenantId,
+        orgShortCode,
       });
 }
 

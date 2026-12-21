@@ -53,6 +53,33 @@ describe("formatError", () => {
       );
     });
 
+    it("preserves lowercase response.data.detail from broker responses including 403/503", () => {
+      const makeBrokerAxiosError = (status: number, detail: string) => {
+        const headers = new AxiosHeaders();
+        const config = { headers };
+        return new AxiosError(
+          "Request failed",
+          String(status),
+          config as never,
+          null,
+          {
+            status,
+            data: { detail },
+            statusText: "",
+            headers: {},
+            config,
+          } as never,
+        );
+      };
+
+      expect(formatError(makeBrokerAxiosError(403, "tenant not allowed"))).toBe(
+        "403: tenant not allowed",
+      );
+      expect(
+        formatError(makeBrokerAxiosError(503, "Xero token unavailable")),
+      ).toBe("503: Xero token unavailable");
+    });
+
     it("returns generic message when no Detail is provided", () => {
       expect(formatError(makeAxiosError(500))).toBe(
         "An error occurred while communicating with Xero.",
@@ -210,6 +237,25 @@ describe("formatError", () => {
       expect(formatError(serialised)).toContain(
         "A validation exception occurred",
       );
+    });
+
+    it("extracts lowercase detail from broker error responses including 403/502 without leaking tokens", () => {
+      const forbidden = makeSerialisedSdkError(403, {
+        detail: "method not allowed",
+      });
+      const badGateway = makeSerialisedSdkError(502, {
+        detail: "Xero token refresh failed",
+      });
+
+      const forbiddenResult = formatError(forbidden);
+      const badGatewayResult = formatError(badGateway);
+
+      expect(forbiddenResult).toBe("403: method not allowed");
+      expect(forbiddenResult).not.toContain("Bearer");
+      expect(forbiddenResult).not.toContain("eyJSECRET");
+      expect(badGatewayResult).toBe("502: Xero token refresh failed");
+      expect(badGatewayResult).not.toContain("Bearer");
+      expect(badGatewayResult).not.toContain("eyJSECRET");
     });
 
     it("never echoes a JSON string it cannot whitelist", () => {

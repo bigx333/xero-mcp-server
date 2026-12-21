@@ -67,7 +67,30 @@ describe("xero-client broker mode and tenant pinning", () => {
             : undefined,
       });
 
+      if (url.startsWith("/redirect-me/")) {
+        res.statusCode = 302;
+        res.setHeader(
+          "location",
+          "https://api.xero.com/api.xro/2.0/Organisation",
+        );
+        res.end();
+        return;
+      }
+
+      if (url === "/html-connections/connections") {
+        res.statusCode = 200;
+        res.setHeader("content-type", "text/html");
+        res.end("<html><body>Not a broker</body></html>");
+        return;
+      }
+
       res.setHeader("content-type", "application/json");
+
+      if (url.startsWith("/deny-org/")) {
+        res.statusCode = 403;
+        res.end(JSON.stringify({ detail: "path not allowed" }));
+        return;
+      }
 
       if (url.endsWith("/connections") && req.method === "GET") {
         res.statusCode = 200;
@@ -78,6 +101,14 @@ describe("xero-client broker mode and tenant pinning", () => {
       if (url.includes("/connections/") && req.method === "DELETE") {
         res.statusCode = 204;
         res.end();
+        return;
+      }
+
+      // Mirror xero-token-broker RuleAuthorizer: every path except /connections
+      // requires a xero-tenant-id header.
+      if (!req.headers["xero-tenant-id"]) {
+        res.statusCode = 403;
+        res.end(JSON.stringify({ detail: "xero-tenant-id is required" }));
         return;
       }
 
@@ -241,11 +272,6 @@ describe("xero-client broker mode and tenant pinning", () => {
         }
       }
 
-      // Verify exact prefix mapping for all 10 SDK API clients.
-      for (const [apiName, prefix] of apiClientPrefixes) {
-        expect(client[apiName].basePath).toBe(`${brokerBaseUrl}${prefix}`);
-      }
-
       await client.authenticate();
       // Pinned tenant skips /connections.
       expect(recordedRequests).toHaveLength(0);
@@ -259,7 +285,11 @@ describe("xero-client broker mode and tenant pinning", () => {
       await client.bankFeedsApi.getFeedConnections(client.tenantId);
       await client.payrollUKApi.getBenefits(client.tenantId);
       await client.payrollNZApi.getDeductions(client.tenantId);
-      await client.appStoreApi.getSubscription("sub-1");
+      // appStoreApi omits xero-tenant-id; reference broker rejects non-/connections
+      // tenantless requests with 403, proving both routing and broker contract.
+      await expect(client.appStoreApi.getSubscription("sub-1")).rejects.toContain(
+        "xero-tenant-id is required",
+      );
       await client.financeApi.getCashValidation(client.tenantId);
 
       expect(recordedRequests.map((r) => `${r.method} ${r.url}`)).toEqual([
@@ -359,6 +389,77 @@ describe("xero-client broker mode and tenant pinning", () => {
         "DELETE /connections/conn-older",
       ]);
       expect(httpsRequestSpy).not.toHaveBeenCalled();
+    });
+
+    it("skips GET /Organisation when XERO_ORG_SHORT_CODE is set", async () => {
+      const client = createXeroClient({
+        XERO_API_BASE_URL: brokerBaseUrl,
+        XERO_BROKER_API_KEY: "xrb_local_0123456789abcdef_shortcode",
+        XERO_TENANT_ID: "tenant-1",
+        XERO_ORG_SHORT_CODE: "!PINNED",
+      });
+
+      const shortCode = await client.getShortCode();
+      expect(shortCode).toBe("!PINNED");
+      expect(recordedRequests).toHaveLength(0);
+      expect(httpsRequestSpy).not.toHaveBeenCalled();
+    });
+
+    it("does not leak the broker key when getShortCode() fails with an SDK error", async () => {
+      const secretKey = "xrb_local_0123456789abcdef_neverleak";
+      const client = createXeroClient({
+        XERO_API_BASE_URL: `${brokerBaseUrl}/deny-org`,
+        XERO_BROKER_API_KEY: secretKey,
+        XERO_TENANT_ID: "tenant-1",
+      });
+
+      let caughtMessage = "";
+      try {
+        await client.getShortCode();
+      } catch (err) {
+        caughtMessage = (err as Error).message;
+      }
+
+      expect(caughtMessage).toContain("Failed to get Organisation short code:");
+      expect(caughtMessage).toContain("403: path not allowed");
+      expect(caughtMessage).not.toContain(secretKey);
+      expect(caughtMessage).not.toContain("Bearer");
+    });
+
+    it("refuses to follow HTTP redirects from the broker on both /connections and SDK calls", async () => {
+      const client = createXeroClient({
+        XERO_API_BASE_URL: `${brokerBaseUrl}/redirect-me`,
+        XERO_BROKER_API_KEY: "xrb_local_0123456789abcdef_noredir",
+      });
+
+      await expect(client.authenticate()).rejects.toThrow();
+      await expect(
+        client.accountingApi.getOrganisations("tenant-1"),
+      ).rejects.toBeDefined();
+      expect(httpsRequestSpy).not.toHaveBeenCalled();
+    });
+
+    it("rejects non-JSON /connections payloads and clears stale tenantId on empty connections", async () => {
+      const htmlClient = createXeroClient({
+        XERO_API_BASE_URL: `${brokerBaseUrl}/html-connections`,
+        XERO_BROKER_API_KEY: "xrb_local_0123456789abcdef_html",
+      });
+      await expect(htmlClient.authenticate()).rejects.toThrow(
+        /Invalid \/connections response/,
+      );
+
+      const client = createXeroClient({
+        XERO_API_BASE_URL: brokerBaseUrl,
+        XERO_BROKER_API_KEY: "xrb_local_0123456789abcdef_empty",
+      });
+      await client.authenticate();
+      expect(client.tenantId).toBe("tenant-newer");
+
+      connectionsPayload = [];
+      await expect(client.authenticate()).rejects.toThrow(
+        /No Xero connections returned/,
+      );
+      expect(client.tenantId).toBe("");
     });
 
     it("blocks OAuth lifecycle methods so identity.xero.com can never be called", async () => {
@@ -471,6 +572,22 @@ describe("xero-client broker mode and tenant pinning", () => {
           XERO_CLIENT_BEARER_TOKEN: "xrb_local_0123456789abcdef_secret",
         }),
       ).toThrow(/XERO_API_BASE_URL must be set/);
+    });
+
+    it("fails closed if XERO_API_BASE_URL is explicitly set to empty or whitespace", () => {
+      expect(() =>
+        createXeroClient({
+          XERO_API_BASE_URL: "",
+          XERO_CLIENT_BEARER_TOKEN: "opaque-non-xrb-broker-key",
+        }),
+      ).toThrow(/must not be empty when set/);
+
+      expect(() =>
+        createXeroClient({
+          XERO_API_BASE_URL: "   ",
+          XERO_CLIENT_BEARER_TOKEN: "opaque-non-xrb-broker-key",
+        }),
+      ).toThrow(/must not be empty when set/);
     });
 
     it("fails closed if XERO_API_BASE_URL is set without a bearer token or broker API key", () => {
